@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from string import punctuation
 from typing import Any, Optional
@@ -23,6 +24,36 @@ from open_webui.models.groups import Groups
 log = logging.getLogger(__name__)
 
 USER_GROUPS_PLACEHOLDERS = ('{{USER_GROUPS}}', '{{USER_GROUP_IDS}}')
+
+LITELLM_SESSION_HEADER = 'x-litellm-session-id'
+CLIENT_SESSION_HEADERS = (
+    'x-litellm-trace-id',
+    'x-litellm-session-id',
+    'x-opencode-session-id',
+    'x-opencode-session',
+    # Cline uses X-Task-ID for its own billing providers. Accept it here as a
+    # generic task/session id for clients that also send it to LiteLLM.
+    'x-task-id',
+    'x-session-id',
+    'x-session-affinity',
+)
+LITELLM_SESSION_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{8,256}$')
+
+
+def get_litellm_session_id(request: Optional[Request] = None, metadata: Optional[dict] = None) -> Optional[str]:
+    """Resolve a LiteLLM session id from the client request headers or Open WebUI chat metadata."""
+    if request is not None:
+        for header in CLIENT_SESSION_HEADERS:
+            value = (request.headers.get(header) or '').strip()
+            if LITELLM_SESSION_ID_PATTERN.fullmatch(value):
+                return value
+
+    if metadata:
+        chat_id = metadata.get('chat_id')
+        if isinstance(chat_id, str) and LITELLM_SESSION_ID_PATTERN.fullmatch(chat_id.strip()):
+            return chat_id.strip()
+
+    return None
 
 
 def normalize_bearer_token(token: Any) -> str:
@@ -230,6 +261,20 @@ async def get_headers_and_cookies(
     if config.get('headers') and isinstance(config.get('headers'), dict):
         custom_headers = await get_custom_headers(config.get('headers'), user, metadata, request=request)
         headers.update(custom_headers)
+
+    # LiteLLM groups spend logs by session. Keep the caller's session id when Open WebUI proxies
+    # to LiteLLM, and fall back to the Open WebUI chat id for conversations started in the UI.
+    # Leave an explicit non-empty custom header untouched, but fill in when it resolved to ''.
+    if str(config.get('provider', '')).lower() == 'litellm':
+        custom_session_headers = {
+            name: value for name, value in headers.items() if str(name).lower() == LITELLM_SESSION_HEADER
+        }
+        if not any(custom_session_headers.values()):
+            session_id = get_litellm_session_id(request, metadata)
+            if session_id:
+                for name in custom_session_headers:
+                    headers.pop(name, None)
+                headers[LITELLM_SESSION_HEADER] = session_id
 
     return headers, cookies
 
