@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from functools import lru_cache
 from string import punctuation
@@ -27,6 +28,29 @@ from open_webui.utils.oauth import get_system_oauth_token
 log = logging.getLogger(__name__)
 
 USER_GROUPS_PLACEHOLDERS = ('{{USER_GROUPS}}', '{{USER_GROUP_IDS}}')
+
+LITELLM_SESSION_HEADER = 'x-litellm-session-id'
+# Vendor-specific session headers, e.g. x-opencode-session-id or x-claude-code-session-id.
+# LiteLLM auto-detects this pattern, so they can be forwarded unchanged.
+VENDOR_SESSION_HEADER = re.compile(r'^x-[a-z0-9]+(?:-[a-z0-9]+)*-session-id$', re.IGNORECASE)
+# Generic names without a vendor segment that LiteLLM would not auto-detect.
+GENERIC_SESSION_HEADERS = ('x-session-id', 'x-session-affinity')
+
+
+def get_litellm_session_headers(request: Optional[Request] = None) -> dict[str, tuple[str, str]]:
+    """Incoming client session headers usable by LiteLLM, keyed by lowered name to (name, value)."""
+    if request is None:
+        return {}
+    candidates = {}
+    for name, value in request.headers.items():
+        value = value.strip()
+        if not value:
+            continue
+        lowered = name.lower()
+        if VENDOR_SESSION_HEADER.match(lowered) or lowered in GENERIC_SESSION_HEADERS:
+            # Client-controlled value going onto the upstream wire; encode like parse_custom_headers does.
+            candidates.setdefault(lowered, (name, quote(value, safe=punctuation + ' \t')))
+    return candidates
 
 
 def normalize_bearer_token(token: Any) -> str:
@@ -232,6 +256,28 @@ async def get_headers_and_cookies(
     if config.get('headers') and isinstance(config.get('headers'), dict):
         custom_headers = await get_custom_headers(config.get('headers'), user, metadata, request=request)
         headers.update(custom_headers)
+
+    # LiteLLM groups spend logs by session id. When proxying to a LiteLLM provider, pass the
+    # caller's session headers through so API clients (e.g. OpenCode) stay grouped in the
+    # LiteLLM session logs. Vendor-specific headers (x-<vendor>-session-id) are auto-detected
+    # by LiteLLM and forwarded unchanged; when only generic names are present, the most
+    # specific one is mirrored into x-litellm-session-id, which LiteLLM would not detect.
+    # A non-empty custom header wins; empty placeholders such as {{CHAT_ID}} are dropped.
+    if str(config.get('provider', '')).lower() == 'litellm':
+        custom_session_headers = {
+            name: value for name, value in headers.items() if str(name).lower() == LITELLM_SESSION_HEADER
+        }
+        if not any(custom_session_headers.values()):
+            session_headers = get_litellm_session_headers(request)
+            if session_headers:
+                for name in custom_session_headers:
+                    headers.pop(name, None)
+                for original, value in session_headers.values():
+                    if not str(headers.get(original) or '').strip():
+                        headers[original] = value
+                if not any(VENDOR_SESSION_HEADER.match(name) for name in session_headers):
+                    lowered = min(session_headers, key=lambda name: (-len(name), name))
+                    headers[LITELLM_SESSION_HEADER] = session_headers[lowered][1]
 
     return headers, cookies
 
